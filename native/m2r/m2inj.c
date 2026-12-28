@@ -920,4 +920,5 @@ int main(void) {
     out("m2inj: done\n");
     return 0;
 #endif
+#endif
 }
