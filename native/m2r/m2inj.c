@@ -761,5 +761,5 @@ int main(void) {
         out("combined call refused (game still has its own buffers via fallback). Next: vary our buffer memory type.\n");
     out("m2inj: done\n");
     return 0;
-}
 #endif
+}
