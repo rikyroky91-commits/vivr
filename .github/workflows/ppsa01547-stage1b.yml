@@ -1,0 +1,94 @@
+name: Build PPSA01547 Stage 1B (TileHeap shrink + top placement + 4 extra buffers)
+
+on:
+  push:
+    branches:
+      - "feature/ppsa01547-stage1"
+    paths:
+      - "native/m2r/**"
+      - ".github/workflows/ppsa01547-stage1b.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stage1b:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18 llvm-18-dev curl unzip python3
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare ps5-payload-sdk v0.50 + 14.42 CRT
+        run: SKIP_MODULE_SDK=1 bash toolchain/setup.sh
+
+      - name: Build Stage 1B reghook blob and ppsa01547-m2inj-1b.elf
+        env:
+          PS5_PAYLOAD_SDK: ${{ github.workspace }}/toolchain/ps5-payload-sdk
+          LLVM_BIN: /usr/lib/llvm-18/bin
+        run: |
+          set -euo pipefail
+          B=/tmp/ps5-m2r-1b
+          rm -rf "$B" && mkdir -p "$B"
+          EU_DEFS="-DSTAGE1B_MEM_TEST=1 -DSTAGE1A_GOT2_IS_MAIN_ALLOC=1 -DNO_LATE_ALLOC=1 -DREG_VA_GOT2=0xa346378u -DREG_VA_GOT2_LAZY=0x8ec6986u -DREG_VA_EBOOT_END=0x0e6e4000u"
+
+          "$LLVM_BIN/clang" --target=x86_64-unknown-none-elf -O2 -fPIC -ffreestanding -fno-builtin -fno-stack-protector \
+            -fno-jump-tables -mno-red-zone -mgeneral-regs-only -fno-asynchronous-unwind-tables -fno-unwind-tables \
+            $EU_DEFS -Inative/m2r -c native/m2r/reghook.c -o "$B/reghook.o"
+          "$LLVM_BIN/ld.lld" -T native/m2r/reghook.ld --no-pie -o "$B/reghook.elf" "$B/reghook.o" 2>&1 | grep -v 'no version information\|cannot find entry' || true
+          "$LLVM_BIN/llvm-objcopy" -O binary --only-section=.text "$B/reghook.elf" "$B/reghook.bin"
+          if "$LLVM_BIN/llvm-readelf" -r "$B/reghook.o" 2>/dev/null | grep -E 'R_X86'; then echo "FAIL: blob has relocations"; exit 1; fi
+          if "$LLVM_BIN/llvm-objdump" -d "$B/reghook.elf" | grep -q '(%rip)'; then echo "FAIL: RIP-relative access"; exit 1; fi
+          h2=$("$LLVM_BIN/llvm-nm" "$B/reghook.elf" | awk '$3 == "hook2" {print $1}')
+          want=$(sed -n 's/^#define REG_HOOK2_OFF \(0x[0-9A-Fa-f]*\)u.*/\1/p' native/m2r/reg_shared.h | tr -d '\r')
+          [ -n "$h2" ] && [ $((16#$h2)) -eq $((want)) ] || { echo "FAIL: hook2 at 0x${h2:-?}, expected $want"; exit 1; }
+
+          python3 - "$B/reghook.bin" "$B/reghook_blob.h" <<'PY'
+          import sys
+          b = open(sys.argv[1], 'rb').read()
+          ph = (0x5a5a4d52425a5a5a).to_bytes(8, 'little')
+          assert b.count(ph) >= 1, f"placeholder x{b.count(ph)}"
+          assert len(b) <= 0xf80, f"blob too large: {len(b)}"
+          with open(sys.argv[2], 'w') as f:
+              f.write("/* Stage 1B generated blob */\n#pragma once\n")
+              f.write(f"static const unsigned int reghook_blob_len = {len(b)};\nstatic const unsigned char reghook_blob[] = {{\n")
+              for i in range(0, len(b), 16):
+                  f.write("  " + ", ".join(f"0x{x:02x}" for x in b[i:i+16]) + ",\n")
+              f.write("};\n")
+          print(f"OK reghook.bin: {len(b)} bytes, placeholders={b.count(ph)}")
+          PY
+
+          cp "$B/reghook_blob.h" native/m2r/reghook_blob.h
+          "$PS5_PAYLOAD_SDK/bin/prospero-clang" -Wall -Wextra -Werror -O2 \
+            -Inative/m2r \
+            -DSTAGE1B_MEM_TEST=1 -DSTAGE1A_GOT2_IS_MAIN_ALLOC=1 -DNO_LATE_ALLOC=1 \
+            -DREG_VA_GOT2=0xa346378u -DREG_VA_GOT2_LAZY=0x8ec6986u -DREG_VA_EBOOT_END=0x0e6e4000u \
+            '-DTITLE_ID="PPSA01547"' \
+            -DVA_REG_STUB=0x8ec78d0u -DVA_REG_GOT=0xa346b20u \
+            -DVA_CAVE=0x8eca000u -DVA_CAVE_END=0x8ecc000u \
+            -DVA_DATA=0x0e6e2000u -DVA_EBOOT_END=0x0e6e4000u \
+            -o ppsa01547-m2inj-1b.elf native/m2r/m2inj.c
+
+          python3 - ppsa01547-m2inj-1b.elf <<'PY'
+          import struct, sys
+          b = open(sys.argv[1], "rb").read()
+          assert b[:6] == b"\x7fELF\x02\x01"
+          shoff, = struct.unpack_from("<Q", b, 40)
+          shentsize, shnum = struct.unpack_from("<HH", b, 58)
+          assert shoff + shnum * shentsize == len(b)
+          print(f"OK ppsa01547-m2inj-1b.elf: {len(b)} bytes, exact_end=True")
+          PY
+          sha256sum ppsa01547-m2inj-1b.elf
+
+      - name: Upload Stage 1B payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppsa01547-stage1b
+          path: ppsa01547-m2inj-1b.elf
+          retention-days: 7

@@ -91,9 +91,9 @@ int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 /* the one payload (native/one) defines this: every m2inj line also goes to its loader log, which players can read */
 void M2INJ_LOG(const char *line);
 #endif
-#ifdef STAGE1A_OBSERVE_ONLY
+#if defined(STAGE1A_OBSERVE_ONLY) || defined(STAGE1B_MEM_TEST)
 static FILE *g_logfp;
-#define STAGE1A_REG_IO_BYTES (sizeof(struct reg_shared) > REG_SHARED_PAGE ? REG_SHARED_PAGE : sizeof(struct reg_shared))
+#define STAGE1_REG_IO_BYTES (sizeof(struct reg_shared) > REG_SHARED_PAGE ? REG_SHARED_PAGE : sizeof(struct reg_shared))
 #endif
 static void out(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void out(const char *fmt, ...) {
@@ -104,7 +104,7 @@ static void out(const char *fmt, ...) {
     va_end(ap);
     fputs(line, stdout);
     fflush(stdout);
-#ifdef STAGE1A_OBSERVE_ONLY
+#if defined(STAGE1A_OBSERVE_ONLY) || defined(STAGE1B_MEM_TEST)
     if (g_logfp) {
         fputs(line, g_logfp);
         fflush(g_logfp);
@@ -463,16 +463,78 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #ifdef STAGE1A_OBSERVE_ONLY
     s.want_mod_region = 0;
 #endif
+#ifdef STAGE1B_MEM_TEST
+    s.want_mod_region = 1;
+#endif
+#ifndef STAGE1B_MEM_TEST
     if (s.want_mod_region)
         s.got2 = 0;
+#endif
     /* the TileHeap size the game will ask for (native placement only: reghook.c reserves its run): the live
      * immediate of its allocation call (eboot 0x85443a2, movabs rdx, size), shrunk by the game check by now. The
      * backport profiles keep TILEHEAP_ORIG, which hook2 matches the game's call against as before. */
     s.tileheap_bytes = TILEHEAP_ORIG;
+#ifdef STAGE1B_MEM_TEST
+    /* Shrink all 10 verified EU PPSA01547 TileHeap movabs sites (0x185c00000 -> 0x125c00000) under SIGSTOP. */
+    static const uint32_t eu_th_sites[10] = {
+        0x806e3bu, 0xc41dd8u, 0xc42009u, 0x63b8558u, 0x66c1db2u,
+        0x83f7794u, 0x83f7b84u, 0x84b84b4u, 0x8a6d8ccu, 0x8a6df48u
+    };
+    const uint64_t th_orig = (uint64_t)TILEHEAP_ORIG;
+    const uint64_t th_new = (uint64_t)(TILEHEAP_ORIG - TILEHEAP_SHRINK);
+    int th_stopped = (kill(pid, SIGSTOP) == 0);
+    if (th_stopped)
+        for (int i = 0; i < 50 && proc_stopped(pid) != 1; i++)
+            sleep_ms(2);
+    int th_ok = 1;
+    int th_already = 1;
+    for (int i = 0; i < 10; i++) {
+        uint64_t v = 0;
+        if (rd(pid, base + eu_th_sites[i], &v, 8) != 0) {
+            out("ABORT: TileHeap site %#x unreadable\n", eu_th_sites[i]);
+            th_ok = 0;
+            break;
+        }
+        if (v != th_orig)
+            th_already = 0;
+        if (v != th_orig && v != th_new) {
+            out("ABORT: TileHeap site %#x = %#llx (expected %#llx or %#llx)\n",
+                eu_th_sites[i], (unsigned long long)v, (unsigned long long)th_orig, (unsigned long long)th_new);
+            th_ok = 0;
+            break;
+        }
+    }
+    if (th_ok && th_already) {
+        int wr_ok = 1;
+        for (int i = 0; i < 10; i++) {
+            if (wr(pid, base + eu_th_sites[i], &th_new, 8) != 0) {
+                out("ABORT: TileHeap write failed at %#x\n", eu_th_sites[i]);
+                wr_ok = 0;
+                break;
+            }
+        }
+        th_ok = wr_ok;
+    }
+    if (th_stopped)
+        for (int i = 0; i < 10; i++) {
+            kill(pid, SIGCONT);
+            sleep_ms(3);
+            if (proc_stopped(pid) == 0)
+                break;
+        }
+    if (!th_ok) {
+        g_why = "EU TileHeap shrink guard failed";
+        return -1;
+    }
+    s.tileheap_bytes = (int64_t)th_new;
+    out("EU TileHeap: 10/10 sites %s %ld -> %ld MiB\n",
+        th_already ? "shrunk" : "already at", (long)(th_orig >> 20), (long)(th_new >> 20));
+#else
     if (s.want_mod_region) {
         (void)rd(pid, base + 0x85443a4u, &s.tileheap_bytes, 8);
         out("TileHeap: %ld MiB\n", (long)(s.tileheap_bytes >> 20));
     }
+#endif
     /* module-region memory: DIRECT of this type (the driver needs GPU-window memory, handoff fix #1);
      * 0xFF = mmap/CPU. 12 = the proven 11.40 recipe and what PS5SX2 uses on this console for CPU-heavy
      * memory and JIT code. 2 (the 13.00-native workaround) is NOT CPU-cached here: under the backport
@@ -488,8 +550,8 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #ifdef NO_LATE_ALLOC
     s.late_done = 1; /* control build: hook2 only logs the game's requests, it allocates nothing of ours */
 #endif
-#ifdef STAGE1A_OBSERVE_ONLY
-    if (wr(pid, data, &s, STAGE1A_REG_IO_BYTES) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0) {
+#if defined(STAGE1A_OBSERVE_ONLY) || defined(STAGE1B_MEM_TEST)
+    if (wr(pid, data, &s, STAGE1_REG_IO_BYTES) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0) {
 #else
     if (wr(pid, data, &s, sizeof(s)) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0) {
 #endif
@@ -514,6 +576,12 @@ int main(void) {
         sizeof(struct reg_shared), __builtin_offsetof(struct reg_shared, h2), sizeof(struct h2_ent),
         REG_SHARED_PAGE,
         (REG_SHARED_PAGE - __builtin_offsetof(struct reg_shared, h2)) / sizeof(struct h2_ent));
+#elif defined(STAGE1B_MEM_TEST)
+    mkdir("/data/vivr", 0777);
+    g_logfp = fopen("/data/vivr/ppsa01547-stage1b.txt", "w");
+    out("STAGE1B MEM-TEST: title=%s stub=%#x got=%#x got2=%#x cave=%#x..%#x data=%#x end=%#x nbuf=%u top_margin=%#llx\n",
+        TITLE_ID, VA_REG_STUB, VA_REG_GOT, REG_VA_GOT2, VA_CAVE, VA_CAVE_END, VA_DATA, VA_EBOOT_END,
+        g_nbuf(), (unsigned long long)TOP_MARGIN);
 #endif
     if (m2inj_wait_launch_s < 0)
         out("m2inj: launch-time injector, armed: waiting for the game launch (no time limit)...\n");
@@ -600,9 +668,9 @@ int main(void) {
             out("the game process ended before registering\nm2inj: done\n");
             return 1;
         }
-#ifdef STAGE1A_OBSERVE_ONLY
+#if defined(STAGE1A_OBSERVE_ONLY) || defined(STAGE1B_MEM_TEST)
         memset(&s, 0, sizeof(s));
-        rd(hooked, data, &s, STAGE1A_REG_IO_BYTES);
+        rd(hooked, data, &s, STAGE1_REG_IO_BYTES);
 #else
         rd(hooked, data, &s, sizeof(s));
 #endif
@@ -630,7 +698,7 @@ int main(void) {
             break;
         }
         memset(&s, 0, sizeof(s));
-        if (rd(hooked, data, &s, STAGE1A_REG_IO_BYTES) == 0 && s.seen_calls > 0) {
+        if (rd(hooked, data, &s, STAGE1_REG_IO_BYTES) == 0 && s.seen_calls > 0) {
             last_good = s;
             if (s.h2_seq != last_seq) {
                 last_seq = s.h2_seq;
@@ -650,7 +718,7 @@ int main(void) {
     }
     if (!exited) {
         memset(&s, 0, sizeof(s));
-        if (rd(hooked, data, &s, STAGE1A_REG_IO_BYTES) == 0 && s.seen_calls > 0)
+        if (rd(hooked, data, &s, STAGE1_REG_IO_BYTES) == 0 && s.seen_calls > 0)
             last_good = s;
     }
     s = last_good;
@@ -686,7 +754,7 @@ int main(void) {
         (unsigned long long)s.h2_total, (long long)(s.h2_total >> 20));
     for (uint64_t i = 0; i < s.h2_n && i < 64; i++) {
         const struct h2_ent *x = &s.h2[i];
-        if (__builtin_offsetof(struct reg_shared, h2) + (i + 1) * sizeof(struct h2_ent) > STAGE1A_REG_IO_BYTES)
+        if (__builtin_offsetof(struct reg_shared, h2) + (i + 1) * sizeof(struct h2_ent) > STAGE1_REG_IO_BYTES)
             break;
         out("  h2[%2lu] rc=%d type=%d size=%#llx (%lld MiB) align=%#llx phys=%#llx avail_rc=%ld free_phys=%#llx free_sz=%#llx (%lld MiB)\n",
             (unsigned long)i, x->rc, x->type, (unsigned long long)x->size, (long long)(x->size >> 20),
@@ -716,6 +784,51 @@ int main(void) {
     /* seen_calls is bumped at the TOP of the hook; the buffer allocation and the combined registration happen
      * afterwards on the game's thread. The first poll can catch it mid-flight (alloc fields still zero, count 0),
      * so wait for the hook to finish before reading the result. */
+#ifdef STAGE1B_MEM_TEST
+    struct reg_shared last_good;
+    memset(&last_good, 0, sizeof(last_good));
+    if (s.seen_calls > 0)
+        last_good = s;
+    int exited = 0;
+    for (int i = 0; i < 15000 / POLL_MS; i++) {
+        if (!proc_alive(hooked)) {
+            exited = 1;
+            break;
+        }
+        memset(&s, 0, sizeof(s));
+        if (rd(hooked, data, &s, STAGE1_REG_IO_BYTES) == 0 && s.seen_calls > 0) {
+            last_good = s;
+            if (s.alloc_done && (s.expanded || s.expand_count > 0 || !s.want_expand))
+                break;
+        }
+        sleep_ms(POLL_MS);
+    }
+    /* Wait up to 25 s more so hook2 logs h2[0]/h2[1] and we verify the game stays alive! */
+    uint64_t last_seq = last_good.h2_seq;
+    int stable_ms = 0;
+    for (int elapsed = 0; !exited && elapsed < 25000; elapsed += 250) {
+        if (!proc_alive(hooked)) {
+            out("game process exited during post-reg watch at %d ms\n", elapsed);
+            exited = 1;
+            break;
+        }
+        memset(&s, 0, sizeof(s));
+        if (rd(hooked, data, &s, STAGE1_REG_IO_BYTES) == 0 && s.seen_calls > 0) {
+            last_good = s;
+            if (s.h2_seq != last_seq) {
+                last_seq = s.h2_seq;
+                stable_ms = 0;
+            } else {
+                stable_ms += 250;
+            }
+        }
+        if (elapsed >= 15000 && last_good.h2_seq > 0 && stable_ms >= 8000)
+            break;
+        sleep_ms(250);
+    }
+    s = last_good;
+    out("exited=%d\n", exited);
+#else
     for (int i = 0; i < 15000 / POLL_MS; i++) {
         rd(hooked, data, &s, sizeof(s));
         /* done: our buffers were registered, or the combined call ran and failed (expand_count), or the allocation
@@ -729,6 +842,7 @@ int main(void) {
             out("...hooked pid %d, waiting for the registration to finish (%ds)\n", hooked, (i + 1) * POLL_MS / 1000);
     }
     rd(hooked, data, &s, sizeof(s));
+#endif
     out("seen_calls %lu\n", (unsigned long)s.seen_calls);
     if (s.seen_calls == 0) {
         out("the game did not call RegisterBuffers2 within the window (or it registered before we hooked). The hook is\n");
@@ -775,6 +889,34 @@ int main(void) {
             (unsigned long)(s.our_start + g_nbuf() - 1));
     else
         out("combined call refused (game still has its own buffers via fallback). Next: vary our buffer memory type.\n");
+#ifdef STAGE1B_MEM_TEST
+    out("hook2 (4-arg): installed %lu seq %lu logged %lu total %#llx (%lld MiB)\n",
+        (unsigned long)s.h2_installed, (unsigned long)s.h2_seq, (unsigned long)s.h2_n,
+        (unsigned long long)s.h2_total, (long long)(s.h2_total >> 20));
+    for (uint64_t i = 0; i < s.h2_n && i < 64; i++) {
+        const struct h2_ent *x = &s.h2[i];
+        if (__builtin_offsetof(struct reg_shared, h2) + (i + 1) * sizeof(struct h2_ent) > STAGE1_REG_IO_BYTES)
+            break;
+        out("  h2[%2lu] rc=%d type=%d size=%#llx (%lld MiB) align=%#llx phys=%#llx avail_rc=%ld free_phys=%#llx free_sz=%#llx (%lld MiB)\n",
+            (unsigned long)i, x->rc, x->type, (unsigned long long)x->size, (long long)(x->size >> 20),
+            (unsigned long long)x->end, (unsigned long long)x->phys,
+            (long)x->avail_rc, (unsigned long long)x->avail_size, (unsigned long long)x->avail_phys,
+            (long long)(x->avail_phys >> 20));
+    }
+    if (!exited) {
+        uint8_t tail2[0x1000];
+        const int trc = rd(hooked, data + 0x1000, tail2, sizeof(tail2));
+        int nz = 0;
+        for (size_t i = 0; i < sizeof(tail2); i++)
+            if (tail2[i])
+                nz++;
+        out("second tail page +0x%x (4 KiB): rc=%d nonzero_bytes=%d\n", (unsigned)(VA_DATA + 0x1000), trc, nz);
+    }
+    out("STAGE1B COMPLETE\nm2inj: done\n");
+    if (g_logfp)
+        fclose(g_logfp);
+    return 0;
+#else
     out("m2inj: done\n");
     return 0;
 #endif

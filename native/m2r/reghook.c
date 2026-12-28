@@ -293,7 +293,7 @@ hook2(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
         s->h2_n++;
     }
     s->h2_seq++;
-#ifdef STAGE1A_OBSERVE_ONLY
+#if defined(STAGE1A_OBSERVE_ONLY) || defined(STAGE1B_MEM_TEST)
     s->h2_total += log_size;
 #endif
     /* The TileHeap has just been placed on the game's main thread - the one context where direct-memory allocation
