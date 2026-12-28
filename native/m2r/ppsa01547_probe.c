@@ -290,10 +290,56 @@ static void read_once(pid_t pid, uintptr_t base, const char *phase) {
     uintptr_t s_mp = lib_sym(pid, klibs, 3, "mprotect", &hit);
     out("dlsym mprotect                         = 0x%016lx (%s)\n", (unsigned long)s_mp, hit ? hit : "MISS");
 
-    dump_stub(pid, base, "RegisterBuffers2", EU_REG_STUB, EU_REG_GOT);
+    /* Find ALL GOT entries matching key dlsym addresses (e.g. true RegisterBuffers2 slot!) */
+    out("--- PLTGOT scan [0xa346100..0xa348000) ---\n");
+    for (uint32_t g = 0xa346100u; g < 0xa348000u; g += 8u) {
+        uint64_t val = 0;
+        if (rd(pid, base + g, &val, 8) != 0)
+            continue;
+        if (val == s_reg || val == s_flip || val == s_main || val == s_alloc || val == s_map) {
+            const char *label = val == s_reg ? "sceVideoOutRegisterBuffers2"
+                              : val == s_flip ? "sceVideoOutSubmitFlip"
+                              : val == s_main ? "sceKernelAllocateMainDirectMemory"
+                              : val == s_alloc ? "sceKernelAllocateDirectMemory"
+                              : "sceKernelMapDirectMemory";
+            out("  GOT MATCH +0x%x = 0x%016lx (%s)\n", g, (unsigned long)val, label);
+        }
+    }
+    /* Also scan PLT stubs [0x8ec64d0..0x8ec92d0) to find which stub jumps to s_reg GOT */
+    out("--- PLT stub scan for RegisterBuffers2 / SubmitFlip / AllocateMain ---\n");
+    for (uint32_t sva = 0x8ec64d0u; sva < 0x8ec92d0u; sva += 16u) {
+        uint8_t b[6];
+        if (rd(pid, base + sva, b, 6) != 0 || b[0] != 0xff || b[1] != 0x25)
+            continue;
+        int32_t disp = 0;
+        memcpy(&disp, b + 2, 4);
+        uint32_t got = sva + 6u + (uint32_t)disp;
+        uint64_t val = 0;
+        if (rd(pid, base + got, &val, 8) != 0)
+            continue;
+        if (val == s_reg || val == s_flip || val == s_main || val == s_alloc || val == s_map) {
+            const char *label = val == s_reg ? "sceVideoOutRegisterBuffers2"
+                              : val == s_flip ? "sceVideoOutSubmitFlip"
+                              : val == s_main ? "sceKernelAllocateMainDirectMemory"
+                              : val == s_alloc ? "sceKernelAllocateDirectMemory"
+                              : "sceKernelMapDirectMemory";
+            out("  STUB MATCH @0x%x -> GOT 0x%x = 0x%016lx (%s)\n", sva, got, (unsigned long)val, label);
+        }
+    }
+    /* Also check all vmmap entries containing 0xe6e0000..0xf600000 (explicit check) */
+    uint64_t end_probe = 0;
+    int r_end = rd(pid, base + 0xe6e3ff8u, &end_probe, 8);
+    uint64_t past_probe = 0;
+    int r_past = rd(pid, base + 0xe6e4000u, &past_probe, 8);
+    uint64_t f52_probe = 0;
+    int r_f52 = rd(pid, base + 0xf520000u, &f52_probe, 8);
+    out("mem edge: +0xe6e3ff8 rc=%d val=0x%lx | +0xe6e4000 rc=%d val=0x%lx | +0xf520000 rc=%d val=0x%lx\n",
+        r_end, (unsigned long)end_probe, r_past, (unsigned long)past_probe, r_f52, (unsigned long)f52_probe);
+
+    dump_stub(pid, base, "RegisterBuffers2_WIP", EU_REG_STUB, EU_REG_GOT);
     dump_stub(pid, base, "SubmitFlip", EU_SF_STUB, EU_SF_GOT);
     dump_stub(pid, base, "AllocateMainDirectMemory", EU_ALLOC2_STUB, EU_ALLOC2_GOT);
-    dump_stub(pid, base, "PSSR_check", EU_PSSR_STUB, EU_PSSR_GOT);
+    dump_stub(pid, base, "PSSR_check_realGOT", EU_PSSR_STUB, 0xa346958u);
 
     uint64_t pssr_flag = 0;
     int frc = rd(pid, base + EU_PSSR_FLAG, &pssr_flag, 8);
@@ -318,7 +364,8 @@ static void read_once(pid_t pid, uintptr_t base, const char *phase) {
 
     /* Cave & .bss candidates */
     check_range_zeros(pid, base, "cave", EU_CAVE_VA, EU_CAVE_VA + EU_CAVE_LEN);
-    check_range_zeros(pid, base, "bss_tail_ph7", 0xe6d8000u, 0xe6e2000u);
+    check_range_zeros(pid, base, "bss_tail_ph7", 0xe6d8000u, 0xe6e4000u);
+    check_range_zeros(pid, base, "after_ph7", 0xe6e4000u, 0xe6e8000u);
     check_range_zeros(pid, base, "bss_tail_ph8", 0xf520000u, 0xf530000u);
 }
 
@@ -357,15 +404,7 @@ int main(void) {
     out("found %s pid=%d base=0x%lx\n", TITLE_ID, (int)pid, (unsigned long)base);
 
     dump_vmmap_near_eboot(pid, base);
-    read_once(pid, base, "t0");
-
-    out("\nwaiting %d s to re-read dynamic GOT / .bss stability...\n", SETTLE_S);
-    sleep_ms(SETTLE_S * 1000);
-    if (find_game() == pid) {
-        read_once(pid, base, "t+25s");
-    } else {
-        out("game closed before second sample\n");
-    }
+    read_once(pid, base, "live");
 
     out("\nppsa01547-probe: done\n");
     notify("PPSA01547 probe: done! See /data/vivr/ppsa01547-probe.txt");
