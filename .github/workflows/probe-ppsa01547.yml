@@ -1,0 +1,53 @@
+name: Build PPSA01547 read-only probe
+
+on:
+  push:
+    branches:
+      - "feature/**"
+    paths:
+      - "native/m2r/ppsa01547_probe.c"
+      - ".github/workflows/probe-ppsa01547.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18 llvm-18-dev curl unzip python3
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare ps5-payload-sdk v0.50 + 14.42 CRT
+        run: SKIP_MODULE_SDK=1 bash toolchain/setup.sh
+
+      - name: Build ppsa01547-probe.elf
+        env:
+          PS5_PAYLOAD_SDK: ${{ github.workspace }}/toolchain/ps5-payload-sdk
+        run: |
+          "$PS5_PAYLOAD_SDK/bin/prospero-clang" -Wall -Wextra -Werror -O2 \
+            -o ppsa01547-probe.elf native/m2r/ppsa01547_probe.c
+          python3 - ppsa01547-probe.elf <<'PY'
+          import struct, sys
+          b = open(sys.argv[1], "rb").read()
+          assert b[:6] == b"\x7fELF\x02\x01"
+          shoff, = struct.unpack_from("<Q", b, 40)
+          shentsize, shnum = struct.unpack_from("<HH", b, 58)
+          assert shoff + shnum * shentsize == len(b)
+          print(f"OK ppsa01547-probe.elf: {len(b)} bytes, exact_end=True")
+          PY
+          sha256sum ppsa01547-probe.elf
+
+      - name: Upload probe payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppsa01547-probe
+          path: ppsa01547-probe.elf
+          retention-days: 7
