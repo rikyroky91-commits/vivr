@@ -613,35 +613,49 @@ int main(void) {
             out("...hooked pid %d, waiting for its registration (%ds)\n", hooked, (i + 1) * POLL_MS / 1000);
     }
 #ifdef STAGE1A_OBSERVE_ONLY
-    /* Observe-only Stage 1A: wait for startup direct-memory allocations (hook2) to settle. */
-    out("seen RegisterBuffers2 call; waiting up to 35 s for hook2 direct-memory allocations to settle...\n");
+    /* Observe-only Stage 1A: preserve the last live snapshot across process exit, and log immediately. */
+    struct reg_shared last_good;
+    memset(&last_good, 0, sizeof(last_good));
+    if (s.seen_calls > 0)
+        last_good = s;
+    out("seen RegisterBuffers2 call (seen=%lu h2_installed=%lu dms=%#llx); waiting up to 35 s for hook2 (4-arg MainDirectMemory) to settle...\n",
+        (unsigned long)s.seen_calls, (unsigned long)s.h2_installed, (unsigned long long)s.dms);
     uint64_t last_seq = 0;
     int stable_ms = 0;
+    int exited = 0;
     for (int elapsed = 0; elapsed < 35000; elapsed += 250) {
         if (!proc_alive(hooked)) {
             out("game process exited while observing hook2 at %d ms\n", elapsed);
+            exited = 1;
             break;
         }
         memset(&s, 0, sizeof(s));
-        rd(hooked, data, &s, STAGE1A_REG_IO_BYTES);
-        if (s.h2_seq != last_seq) {
-            last_seq = s.h2_seq;
-            stable_ms = 0;
-        } else {
-            stable_ms += 250;
+        if (rd(hooked, data, &s, STAGE1A_REG_IO_BYTES) == 0 && s.seen_calls > 0) {
+            last_good = s;
+            if (s.h2_seq != last_seq) {
+                last_seq = s.h2_seq;
+                stable_ms = 0;
+            } else {
+                stable_ms += 250;
+            }
         }
-        if (elapsed >= 15000 && s.h2_seq > 0 && stable_ms >= 8000)
+        if (elapsed >= 15000 && last_good.h2_seq > 0 && stable_ms >= 8000)
             break;
         sleep_ms(250);
         if ((elapsed + 250) % 5000 == 0)
             out("...t+%ds seen_calls=%lu h2_installed=%lu h2_seq=%lu h2_n=%lu h2_total=%#llx\n",
-                (elapsed + 250) / 1000, (unsigned long)s.seen_calls, (unsigned long)s.h2_installed,
-                (unsigned long)s.h2_seq, (unsigned long)s.h2_n, (unsigned long long)s.h2_total);
+                (elapsed + 250) / 1000, (unsigned long)last_good.seen_calls, (unsigned long)last_good.h2_installed,
+                (unsigned long)last_good.h2_seq, (unsigned long)last_good.h2_n,
+                (unsigned long long)last_good.h2_total);
     }
-    memset(&s, 0, sizeof(s));
-    rd(hooked, data, &s, STAGE1A_REG_IO_BYTES);
-    out("seen_calls %lu game_rc %#lx (%ld)\n", (unsigned long)s.seen_calls,
-        (unsigned long)(uint64_t)s.game_rc, (long)s.game_rc);
+    if (!exited) {
+        memset(&s, 0, sizeof(s));
+        if (rd(hooked, data, &s, STAGE1A_REG_IO_BYTES) == 0 && s.seen_calls > 0)
+            last_good = s;
+    }
+    s = last_good;
+    out("seen_calls %lu game_rc %#lx (%ld) exited=%d\n", (unsigned long)s.seen_calls,
+        (unsigned long)(uint64_t)s.game_rc, (long)s.game_rc, exited);
     if (s.seen_calls == 0) {
         out("no RegisterBuffers2 call seen\nm2inj: done\n");
         if (g_logfp)
@@ -666,7 +680,7 @@ int main(void) {
     out("dms probe: dms %#llx (%lld MiB) avail_rc %#lx; largest free run (swapped out-ptrs): phys %#llx, size %#llx (%lld MiB)\n",
         (unsigned long long)s.dms, (long long)(s.dms >> 20), (unsigned long)(uint64_t)s.avail_rc,
         (unsigned long long)s.avail_size, (unsigned long long)s.avail_phys, (long long)(s.avail_phys >> 20));
-    out("hook2: installed %lu got2 %#lx -> %#lx fn_alloc2 %#llx seq %lu logged %lu total %#llx (%lld MiB)\n",
+    out("hook2 (4-arg AllocateMainDirectMemory): installed %lu got2 %#lx -> %#lx fn_alloc2 %#llx seq %lu logged %lu total %#llx (%lld MiB)\n",
         (unsigned long)s.h2_installed, (unsigned long)s.got2, (unsigned long)s.hook2_addr,
         (unsigned long long)s.fn_alloc2, (unsigned long)s.h2_seq, (unsigned long)s.h2_n,
         (unsigned long long)s.h2_total, (long long)(s.h2_total >> 20));
@@ -674,24 +688,26 @@ int main(void) {
         const struct h2_ent *x = &s.h2[i];
         if (__builtin_offsetof(struct reg_shared, h2) + (i + 1) * sizeof(struct h2_ent) > STAGE1A_REG_IO_BYTES)
             break;
-        out("  h2[%2lu] rc=%d type=%d size=%#llx (%lld MiB) range=[%#llx..%#llx) phys=%#llx avail_rc=%ld free_phys=%#llx free_sz=%#llx (%lld MiB)\n",
+        out("  h2[%2lu] rc=%d type=%d size=%#llx (%lld MiB) align=%#llx phys=%#llx avail_rc=%ld free_phys=%#llx free_sz=%#llx (%lld MiB)\n",
             (unsigned long)i, x->rc, x->type, (unsigned long long)x->size, (long long)(x->size >> 20),
-            (unsigned long long)x->start, (unsigned long long)x->end, (unsigned long long)x->phys,
+            (unsigned long long)x->end, (unsigned long long)x->phys,
             (long)x->avail_rc, (unsigned long long)x->avail_size, (unsigned long long)x->avail_phys,
             (long long)(x->avail_phys >> 20));
     }
-    uint8_t tail2[0x1000];
-    const int trc = rd(hooked, data + 0x1000, tail2, sizeof(tail2));
-    int nz = 0;
-    size_t first_nz = 0;
-    for (size_t i = 0; i < sizeof(tail2); i++)
-        if (tail2[i]) {
-            if (!nz)
-                first_nz = i;
-            nz++;
-        }
-    out("second tail page +0x%x (4 KiB): rc=%d nonzero_bytes=%d first_nz_off=%#zx\n",
-        (unsigned)(VA_DATA + 0x1000), trc, nz, first_nz);
+    if (!exited) {
+        uint8_t tail2[0x1000];
+        const int trc = rd(hooked, data + 0x1000, tail2, sizeof(tail2));
+        int nz = 0;
+        size_t first_nz = 0;
+        for (size_t i = 0; i < sizeof(tail2); i++)
+            if (tail2[i]) {
+                if (!nz)
+                    first_nz = i;
+                nz++;
+            }
+        out("second tail page +0x%x (4 KiB): rc=%d nonzero_bytes=%d first_nz_off=%#zx\n",
+            (unsigned)(VA_DATA + 0x1000), trc, nz, first_nz);
+    }
     out("STAGE1A COMPLETE (observe-only: no buffers appended, no module/pool allocated)\nm2inj: done\n");
     if (g_logfp)
         fclose(g_logfp);

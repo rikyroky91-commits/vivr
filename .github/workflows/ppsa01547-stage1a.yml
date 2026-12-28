@@ -36,7 +36,7 @@ jobs:
           set -euo pipefail
           B=/tmp/ps5-m2r-1a
           rm -rf "$B" && mkdir -p "$B"
-          EU_DEFS="-DSTAGE1A_OBSERVE_ONLY=1 -DNO_LATE_ALLOC=1 -DREG_VA_GOT2=0xa346378u -DREG_VA_GOT2_LAZY=0x8ec6986u -DREG_VA_EBOOT_END=0x0e6e4000u"
+          EU_DEFS="-DSTAGE1A_OBSERVE_ONLY=1 -DSTAGE1A_GOT2_IS_MAIN_ALLOC=1 -DNO_LATE_ALLOC=1 -DREG_VA_GOT2=0xa346378u -DREG_VA_GOT2_LAZY=0x8ec6986u -DREG_VA_EBOOT_END=0x0e6e4000u"
 
           "$LLVM_BIN/clang" --target=x86_64-unknown-none-elf -O2 -fPIC -ffreestanding -fno-builtin -fno-stack-protector \
             -fno-jump-tables -mno-red-zone -mgeneral-regs-only -fno-asynchronous-unwind-tables -fno-unwind-tables \

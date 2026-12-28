@@ -250,17 +250,35 @@ typedef int32_t (*h2_avail_t)(int64_t, int64_t, uint64_t, uint64_t *, int64_t *)
 __attribute__((section(".hook2text"), used, noinline)) uint64_t
 hook2(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
     struct reg_shared *s = sp();
+#ifdef STAGE1A_GOT2_IS_MAIN_ALLOC
+    (void)e;
+    (void)f;
+    /* PPSA01547 GOT 0xa346378 is sceKernelAllocateMainDirectMemory(len, align, memoryType, &physOut) (4 args). */
+    typedef int32_t (*h2_main_alloc_t)(uint64_t, uint64_t, int32_t, int64_t *);
+    const int32_t rc = ((h2_main_alloc_t)s->fn_alloc2)(a, b, (int32_t)c, (int64_t *)(uintptr_t)d);
+    const uint64_t log_size = a;
+    const uint64_t log_start = 0;
+    const uint64_t log_end = b; /* alignment stored in end for Stage 1A display */
+    const int32_t log_type = (int32_t)c;
+    const uint64_t log_phys_ptr = d;
+#else
     const int32_t rc = ((h2_alloc_t)s->fn_alloc2)((int64_t)a, (int64_t)b, c, d, (int32_t)e, (int64_t *)(uintptr_t)f);
+    const uint64_t log_size = c;
+    const uint64_t log_start = a;
+    const uint64_t log_end = b;
+    const int32_t log_type = (int32_t)e;
+    const uint64_t log_phys_ptr = f;
+#endif
     /* only the entries inside reg_shared's own page: past it is m3b3c's alloc_shared */
     if (s->h2_n < 64 && __builtin_offsetof(struct reg_shared, h2) + (s->h2_n + 1) * sizeof(struct h2_ent) <=
                             REG_SHARED_PAGE) {
         struct h2_ent *x = &s->h2[s->h2_n];
-        x->size = c;
-        x->start = a;
-        x->end = b;
-        x->type = (int32_t)e;
+        x->size = log_size;
+        x->start = log_start;
+        x->end = log_end;
+        x->type = log_type;
         x->rc = rc;
-        x->phys = f ? *(const volatile uint64_t *)(uintptr_t)f : 0;
+        x->phys = log_phys_ptr ? *(const volatile uint64_t *)(uintptr_t)log_phys_ptr : 0;
         x->avail_rc = -1;
         x->avail_size = 0;
         x->avail_phys = 0;
@@ -276,7 +294,7 @@ hook2(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
     }
     s->h2_seq++;
 #ifdef STAGE1A_OBSERVE_ONLY
-    s->h2_total += c;
+    s->h2_total += log_size;
 #endif
     /* The TileHeap has just been placed on the game's main thread - the one context where direct-memory allocation
      * works (the flip thread gets ENOMEM even with GiB free). Under the 13.00 backport shim (its own pool) the module
