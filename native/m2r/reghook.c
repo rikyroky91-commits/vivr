@@ -68,6 +68,20 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         for (int i = 0; i < 12; i++)
             s->raw_rec[i] = rb[i];
     }
+#ifdef STAGE1A_OBSERVE_ONLY
+    if (!s->dms && s->fn_dms) {
+        typedef int64_t (*dms1a_t)(void);
+        typedef int32_t (*avail1a_t)(int64_t, int64_t, uint64_t, uint64_t *, int64_t *);
+        s->dms = ((dms1a_t)s->fn_dms)();
+        if (s->dms > 0 && s->fn_avail) {
+            uint64_t asz = 0;
+            int64_t aphys = -1;
+            s->avail_rc = ((avail1a_t)s->fn_avail)(0, s->dms, 0x200000, &asz, &aphys);
+            s->avail_size = asz;
+            s->avail_phys = aphys;
+        }
+    }
+#endif
 
     if (s->want_expand && !s->alloc_done && s->fn_alloc && s->fn_map) {
         typedef int32_t (*alloc_t)(int64_t, int64_t, uint64_t, uint64_t, int32_t, int64_t *);
@@ -261,6 +275,9 @@ hook2(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
         s->h2_n++;
     }
     s->h2_seq++;
+#ifdef STAGE1A_OBSERVE_ONLY
+    s->h2_total += c;
+#endif
     /* The TileHeap has just been placed on the game's main thread - the one context where direct-memory allocation
      * works (the flip thread gets ENOMEM even with GiB free). Under the 13.00 backport shim (its own pool) the module
      * region + pool were taken here; natively they are already stacked at the top by the reghook (reg_entry), and a

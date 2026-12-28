@@ -47,9 +47,15 @@
 
 /* The second allocator's GOT slot and its unresolved (lazy PLT) value, eboot-relative (PPSA38500).
  * Firmware-independent: these are offsets in the game, not in a system library. */
+#ifndef REG_VA_GOT2
 #define REG_VA_GOT2 0xa3eb400u
+#endif
+#ifndef REG_VA_GOT2_LAZY
 #define REG_VA_GOT2_LAZY 0x8f68c96u
+#endif
+#ifndef REG_VA_EBOOT_END
 #define REG_VA_EBOOT_END 0xe7c8000u
+#endif
 /* reg_shared sits at eboot+0xe7c6000 and alloc_shared at +0xe7c7000: only this much is ours. h2[] runs past
  * that page if all 64 entries fill, so the hook stops logging at the last entry that fits. */
 #define REG_SHARED_PAGE 0x1000u

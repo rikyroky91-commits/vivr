@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/sysctl.h>
@@ -27,14 +28,28 @@
 #include "fw_profiles.h"
 #include "proc_write.h"
 
+#ifndef TITLE_ID
 #define TITLE_ID "PPSA38500"
+#endif
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
+#ifndef VA_REG_STUB
 #define VA_REG_STUB 0x8f678e0u
+#endif
+#ifndef VA_REG_GOT
 #define VA_REG_GOT 0xa3eaa28u
+#endif
+#ifndef VA_CAVE
 #define VA_CAVE 0x8f6a000u
+#endif
+#ifndef VA_CAVE_END
 #define VA_CAVE_END 0x8f6c000u
+#endif
+#ifndef VA_DATA
 #define VA_DATA 0xe7c6000u
+#endif
+#ifndef VA_EBOOT_END
 #define VA_EBOOT_END 0xe7c8000u
+#endif
 #define BUF_BYTES 33423360ULL
 /* NBUF = how many of OUR buffers we append to the game's 2 (total registered = 2 + NBUF). 4 is the
  * frame loop's need (2 gen/real pairs) and the proven 11.40 value. On 13.00 that total (6) blanks
@@ -76,6 +91,10 @@ int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 /* the one payload (native/one) defines this: every m2inj line also goes to its loader log, which players can read */
 void M2INJ_LOG(const char *line);
 #endif
+#ifdef STAGE1A_OBSERVE_ONLY
+static FILE *g_logfp;
+#define STAGE1A_REG_IO_BYTES (sizeof(struct reg_shared) > REG_SHARED_PAGE ? REG_SHARED_PAGE : sizeof(struct reg_shared))
+#endif
 static void out(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void out(const char *fmt, ...) {
     char line[1024];
@@ -85,6 +104,12 @@ static void out(const char *fmt, ...) {
     va_end(ap);
     fputs(line, stdout);
     fflush(stdout);
+#ifdef STAGE1A_OBSERVE_ONLY
+    if (g_logfp) {
+        fputs(line, g_logfp);
+        fflush(g_logfp);
+    }
+#endif
     klog_printf("m2inj: %s", line);
 #ifdef M2INJ_LOG
     M2INJ_LOG(line);
@@ -413,7 +438,11 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     s.fn_mprotect = fmp;
     s.got2 = base + REG_VA_GOT2;
     s.hook2_addr = cave + REG_HOOK2_OFF;
+#ifdef STAGE1A_OBSERVE_ONLY
+    s.want_expand = 0;
+#else
     s.want_expand = 1;
+#endif
     s.nbuf = g_nbuf();
     s.buf_bytes = BUF_BYTES;
     s.buf_mem_type = BUF_MEM_TYPE;
@@ -430,6 +459,9 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     s.want_mod_region = g_fw->want_mod_region;
 #ifdef REGHOOK_ALLOC
     s.want_mod_region = 1;
+#endif
+#ifdef STAGE1A_OBSERVE_ONLY
+    s.want_mod_region = 0;
 #endif
     if (s.want_mod_region)
         s.got2 = 0;
@@ -456,7 +488,11 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #ifdef NO_LATE_ALLOC
     s.late_done = 1; /* control build: hook2 only logs the game's requests, it allocates nothing of ours */
 #endif
+#ifdef STAGE1A_OBSERVE_ONLY
+    if (wr(pid, data, &s, STAGE1A_REG_IO_BYTES) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0) {
+#else
     if (wr(pid, data, &s, sizeof(s)) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0) {
+#endif
         g_why = "writing the hook into the game failed";
         return 0;
     }
@@ -469,6 +505,16 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 }
 
 int main(void) {
+#ifdef STAGE1A_OBSERVE_ONLY
+    mkdir("/data/vivr", 0777);
+    g_logfp = fopen("/data/vivr/ppsa01547-m2inj.txt", "w");
+    out("STAGE1A OBSERVE-ONLY: title=%s stub=%#x got=%#x got2=%#x cave=%#x..%#x data=%#x end=%#x\n",
+        TITLE_ID, VA_REG_STUB, VA_REG_GOT, REG_VA_GOT2, VA_CAVE, VA_CAVE_END, VA_DATA, VA_EBOOT_END);
+    out("reg_shared: sizeof=%zu offsetof(h2)=%zu sizeof(h2_ent)=%zu page=%u max_fit=%zu\n",
+        sizeof(struct reg_shared), __builtin_offsetof(struct reg_shared, h2), sizeof(struct h2_ent),
+        REG_SHARED_PAGE,
+        (REG_SHARED_PAGE - __builtin_offsetof(struct reg_shared, h2)) / sizeof(struct h2_ent));
+#endif
     if (m2inj_wait_launch_s < 0)
         out("m2inj: launch-time injector, armed: waiting for the game launch (no time limit)...\n");
     else
@@ -554,13 +600,103 @@ int main(void) {
             out("the game process ended before registering\nm2inj: done\n");
             return 1;
         }
+#ifdef STAGE1A_OBSERVE_ONLY
+        memset(&s, 0, sizeof(s));
+        rd(hooked, data, &s, STAGE1A_REG_IO_BYTES);
+#else
         rd(hooked, data, &s, sizeof(s));
+#endif
         if (s.seen_calls > 0)
             break;
         sleep_ms(POLL_MS);
         if (i % (8000 / POLL_MS) == (8000 / POLL_MS) - 1)
             out("...hooked pid %d, waiting for its registration (%ds)\n", hooked, (i + 1) * POLL_MS / 1000);
     }
+#ifdef STAGE1A_OBSERVE_ONLY
+    /* Observe-only Stage 1A: wait for startup direct-memory allocations (hook2) to settle. */
+    out("seen RegisterBuffers2 call; waiting up to 35 s for hook2 direct-memory allocations to settle...\n");
+    uint64_t last_seq = 0;
+    int stable_ms = 0;
+    for (int elapsed = 0; elapsed < 35000; elapsed += 250) {
+        if (!proc_alive(hooked)) {
+            out("game process exited while observing hook2 at %d ms\n", elapsed);
+            break;
+        }
+        memset(&s, 0, sizeof(s));
+        rd(hooked, data, &s, STAGE1A_REG_IO_BYTES);
+        if (s.h2_seq != last_seq) {
+            last_seq = s.h2_seq;
+            stable_ms = 0;
+        } else {
+            stable_ms += 250;
+        }
+        if (elapsed >= 15000 && s.h2_seq > 0 && stable_ms >= 8000)
+            break;
+        sleep_ms(250);
+        if ((elapsed + 250) % 5000 == 0)
+            out("...t+%ds seen_calls=%lu h2_installed=%lu h2_seq=%lu h2_n=%lu h2_total=%#llx\n",
+                (elapsed + 250) / 1000, (unsigned long)s.seen_calls, (unsigned long)s.h2_installed,
+                (unsigned long)s.h2_seq, (unsigned long)s.h2_n, (unsigned long long)s.h2_total);
+    }
+    memset(&s, 0, sizeof(s));
+    rd(hooked, data, &s, STAGE1A_REG_IO_BYTES);
+    out("seen_calls %lu game_rc %#lx (%ld)\n", (unsigned long)s.seen_calls,
+        (unsigned long)(uint64_t)s.game_rc, (long)s.game_rc);
+    if (s.seen_calls == 0) {
+        out("no RegisterBuffers2 call seen\nm2inj: done\n");
+        if (g_logfp)
+            fclose(g_logfp);
+        return 1;
+    }
+    out("game call: handle %#lx set %lu start %lu count %lu attr %#lx\n", (unsigned long)s.last[0],
+        (unsigned long)s.last[1], (unsigned long)s.last[2], (unsigned long)s.last[3], (unsigned long)s.last[4]);
+    out("orig_register %#lx fn_alloc %#lx fn_map %#lx fn_dms %#lx fn_avail %#lx fn_mprotect %#lx\n",
+        (unsigned long)s.orig_register, (unsigned long)s.fn_alloc, (unsigned long)s.fn_map,
+        (unsigned long)s.fn_dms, (unsigned long)s.fn_avail, (unsigned long)s.fn_mprotect);
+    out("attr0: %#018lx %#018lx %#018lx %#018lx | %#018lx %#018lx %#018lx %#018lx\n",
+        (unsigned long)s.attr0[0], (unsigned long)s.attr0[1], (unsigned long)s.attr0[2], (unsigned long)s.attr0[3],
+        (unsigned long)s.attr0[4], (unsigned long)s.attr0[5], (unsigned long)s.attr0[6], (unsigned long)s.attr0[7]);
+    out("attr1: %#018lx %#018lx %#018lx %#018lx | %#018lx %#018lx %#018lx %#018lx\n",
+        (unsigned long)s.attr1[0], (unsigned long)s.attr1[1], (unsigned long)s.attr1[2], (unsigned long)s.attr1[3],
+        (unsigned long)s.attr1[4], (unsigned long)s.attr1[5], (unsigned long)s.attr1[6], (unsigned long)s.attr1[7]);
+    out("game record dump (first 96 bytes of its buffer array, as u64):\n");
+    for (int i = 0; i < 12; i += 4)
+        out("  [%2d] %#018lx %#018lx %#018lx %#018lx\n", i, (unsigned long)s.raw_rec[i],
+            (unsigned long)s.raw_rec[i + 1], (unsigned long)s.raw_rec[i + 2], (unsigned long)s.raw_rec[i + 3]);
+    out("dms probe: dms %#llx (%lld MiB) avail_rc %#lx; largest free run (swapped out-ptrs): phys %#llx, size %#llx (%lld MiB)\n",
+        (unsigned long long)s.dms, (long long)(s.dms >> 20), (unsigned long)(uint64_t)s.avail_rc,
+        (unsigned long long)s.avail_size, (unsigned long long)s.avail_phys, (long long)(s.avail_phys >> 20));
+    out("hook2: installed %lu got2 %#lx -> %#lx fn_alloc2 %#llx seq %lu logged %lu total %#llx (%lld MiB)\n",
+        (unsigned long)s.h2_installed, (unsigned long)s.got2, (unsigned long)s.hook2_addr,
+        (unsigned long long)s.fn_alloc2, (unsigned long)s.h2_seq, (unsigned long)s.h2_n,
+        (unsigned long long)s.h2_total, (long long)(s.h2_total >> 20));
+    for (uint64_t i = 0; i < s.h2_n && i < 64; i++) {
+        const struct h2_ent *x = &s.h2[i];
+        if (__builtin_offsetof(struct reg_shared, h2) + (i + 1) * sizeof(struct h2_ent) > STAGE1A_REG_IO_BYTES)
+            break;
+        out("  h2[%2lu] rc=%d type=%d size=%#llx (%lld MiB) range=[%#llx..%#llx) phys=%#llx avail_rc=%ld free_phys=%#llx free_sz=%#llx (%lld MiB)\n",
+            (unsigned long)i, x->rc, x->type, (unsigned long long)x->size, (long long)(x->size >> 20),
+            (unsigned long long)x->start, (unsigned long long)x->end, (unsigned long long)x->phys,
+            (long)x->avail_rc, (unsigned long long)x->avail_size, (unsigned long long)x->avail_phys,
+            (long long)(x->avail_phys >> 20));
+    }
+    uint8_t tail2[0x1000];
+    const int trc = rd(hooked, data + 0x1000, tail2, sizeof(tail2));
+    int nz = 0;
+    size_t first_nz = 0;
+    for (size_t i = 0; i < sizeof(tail2); i++)
+        if (tail2[i]) {
+            if (!nz)
+                first_nz = i;
+            nz++;
+        }
+    out("second tail page +0x%x (4 KiB): rc=%d nonzero_bytes=%d first_nz_off=%#zx\n",
+        (unsigned)(VA_DATA + 0x1000), trc, nz, first_nz);
+    out("STAGE1A COMPLETE (observe-only: no buffers appended, no module/pool allocated)\nm2inj: done\n");
+    if (g_logfp)
+        fclose(g_logfp);
+    return 0;
+#else
     /* seen_calls is bumped at the TOP of the hook; the buffer allocation and the combined registration happen
      * afterwards on the game's thread. The first poll can catch it mid-flight (alloc fields still zero, count 0),
      * so wait for the hook to finish before reading the result. */
@@ -626,3 +762,4 @@ int main(void) {
     out("m2inj: done\n");
     return 0;
 }
+#endif
