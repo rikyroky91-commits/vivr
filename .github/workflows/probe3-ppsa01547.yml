@@ -1,0 +1,40 @@
+name: Build PPSA01547 probe3 (AGC/Pad/upscaler verify)
+
+on:
+  push:
+    branches:
+      - "feature/ppsa01547-probe"
+    paths:
+      - "native/m2r/ppsa01547_probe3.c"
+      - ".github/workflows/probe3-ppsa01547.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18 llvm-18-dev curl unzip python3
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+      - name: Prepare ps5-payload-sdk v0.50 + 14.42 CRT
+        run: SKIP_MODULE_SDK=1 bash toolchain/setup.sh
+      - name: Build ppsa01547-probe3.elf
+        env:
+          PS5_PAYLOAD_SDK: ${{ github.workspace }}/toolchain/ps5-payload-sdk
+        run: |
+          "$PS5_PAYLOAD_SDK/bin/prospero-clang" -Wall -Wextra -Werror -O2 \
+            -o ppsa01547-probe3.elf native/m2r/ppsa01547_probe3.c
+          sha256sum ppsa01547-probe3.elf
+      - name: Upload probe3 payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppsa01547-probe3
+          path: ppsa01547-probe3.elf
+          retention-days: 7
